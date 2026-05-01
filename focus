@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""focus-timer — terminal Pomodoro/focus session tracker."""
+
+import sys
+import os
+import time
+import signal
+import datetime
+import subprocess
+import argparse
+from pathlib import Path
+
+LOG_DIR = Path.home() / ".focus"
+
+
+def log_path(date=None):
+    d = date or datetime.date.today()
+    return LOG_DIR / f"{d}.log"
+
+
+def ensure_log_dir():
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def write_session(duration_planned, duration_actual, label, interrupted=False):
+    ensure_log_dir()
+    now = datetime.datetime.now()
+    status = "interrupted" if interrupted else "done"
+    label_part = f" [{label}]" if label else ""
+    line = f"{now.strftime('%H:%M')} {duration_planned}m{label_part} — {duration_actual}m {status}\n"
+    with open(log_path(), "a") as f:
+        f.write(line)
+
+
+def notify(message):
+    """Send desktop notification, silently ignore if notify-send not available."""
+    try:
+        subprocess.run(
+            ["notify-send", "--app-name=focus-timer", "Focus session complete", message],
+            capture_output=True, timeout=3
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+
+
+def bell():
+    """Ring terminal bell."""
+    sys.stdout.write("\a")
+    sys.stdout.flush()
+
+
+def format_time(seconds):
+    m, s = divmod(seconds, 60)
+    return f"{m:02d}:{s:02d}"
+
+
+def run_timer(minutes, label):
+    total_seconds = minutes * 60
+    elapsed = 0
+    start_time = time.time()
+
+    interrupted = False
+    actual_minutes = minutes
+
+    def handle_interrupt(sig, frame):
+        nonlocal interrupted, actual_minutes
+        interrupted = True
+        actual_elapsed = time.time() - start_time
+        actual_minutes = max(1, round(actual_elapsed / 60))
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, handle_interrupt)
+
+    label_display = f" · {label}" if label else ""
+    print(f"\nFocus{label_display} — {minutes}m\n")
+
+    try:
+        while elapsed < total_seconds:
+            remaining = total_seconds - elapsed
+            bar_width = 30
+            filled = int((elapsed / total_seconds) * bar_width)
+            bar = "█" * filled + "░" * (bar_width - filled)
+            pct = int((elapsed / total_seconds) * 100)
+
+            sys.stdout.write(
+                f"\r  [{bar}] {pct:3d}%  {format_time(remaining)} remaining  "
+            )
+            sys.stdout.flush()
+
+            time.sleep(1)
+            elapsed = int(time.time() - start_time)
+
+        # Done
+        sys.stdout.write(f"\r  [{'█' * bar_width}] 100%  00:00 done!       \n")
+        sys.stdout.flush()
+        print(f"\n  Session complete. {minutes}m focused.")
+
+        bell()
+        msg = f"{minutes} minutes" + (f" — {label}" if label else "")
+        notify(msg)
+        write_session(minutes, minutes, label, interrupted=False)
+
+    except KeyboardInterrupt:
+        actual_elapsed = int(time.time() - start_time)
+        actual_minutes = max(1, round(actual_elapsed / 60))
+        sys.stdout.write(f"\n\n  Stopped at {format_time(actual_elapsed)}. Logged {actual_minutes}m.\n")
+        sys.stdout.flush()
+        write_session(minutes, actual_minutes, label, interrupted=True)
+
+    print()
+
+
+def parse_log_line(line):
+    """Parse: '14:32 25m [label] — 25m done' or '14:32 25m — 12m interrupted'"""
+    line = line.strip()
+    if not line:
+        return None
+    try:
+        time_str, rest = line.split(" ", 1)
+        planned_str, rest = rest.split("m", 1)
+        planned = int(planned_str)
+        # Optional label in brackets
+        label = None
+        if rest.startswith(" ["):
+            end = rest.index("]")
+            label = rest[2:end]
+            rest = rest[end + 1:]
+        # " — Xm status"
+        _, detail = rest.split("—", 1)
+        detail = detail.strip()
+        actual_str, status = detail.rsplit("m", 1)
+        actual = int(actual_str.strip())
+        status = status.strip()
+        return {
+            "time": time_str,
+            "planned": planned,
+            "actual": actual,
+            "label": label,
+            "status": status,
+        }
+    except Exception:
+        return None
+
+
+def show_log(days=1):
+    ensure_log_dir()
+    today = datetime.date.today()
+
+    for i in range(days - 1, -1, -1):
+        date = today - datetime.timedelta(days=i)
+        path = log_path(date)
+        if not path.exists():
+            if days > 1:
+                print(f"{date}  (no sessions)")
+            continue
+
+        with open(path) as f:
+            lines = f.readlines()
+
+        sessions = [parse_log_line(l) for l in lines]
+        sessions = [s for s in sessions if s]
+
+        total = sum(s["actual"] for s in sessions)
+        complete = sum(1 for s in sessions if s["status"] == "done")
+
+        if days > 1:
+            label = "today" if i == 0 else str(date)
+            print(f"\n{label}  ({len(sessions)} sessions, {total}m total)")
+        else:
+            print(f"\nToday — {len(sessions)} sessions, {total}m focused")
+
+        for s in sessions:
+            status_icon = "✓" if s["status"] == "done" else "·"
+            label_part = f"  {s['label']}" if s["label"] else ""
+            print(f"  {status_icon} {s['time']}  {s['actual']}m{label_part}")
+
+    if days == 1:
+        path = log_path(today)
+        if not path.exists():
+            print("\nNo sessions today yet. Start one: focus 25")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="focus",
+        description="Start a focus session or view your log.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+examples:
+  focus 25               start a 25-minute session
+  focus 50 "deep work"  start a 50-minute labeled session
+  focus --log           show today's sessions
+  focus --week          show past 7 days
+        """
+    )
+    parser.add_argument("minutes", nargs="?", type=int, help="session length in minutes")
+    parser.add_argument("label", nargs="?", type=str, help="optional session label")
+    parser.add_argument("--log", action="store_true", help="show today's sessions")
+    parser.add_argument("--week", action="store_true", help="show past 7 days")
+
+    args = parser.parse_args()
+
+    if args.log:
+        show_log(days=1)
+    elif args.week:
+        show_log(days=7)
+    elif args.minutes:
+        if args.minutes < 1 or args.minutes > 480:
+            print("error: minutes must be between 1 and 480", file=sys.stderr)
+            sys.exit(1)
+        run_timer(args.minutes, args.label)
+    else:
+        parser.print_help()
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
